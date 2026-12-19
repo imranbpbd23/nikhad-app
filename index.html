@@ -305,7 +305,7 @@ const SHOP_ADDRESS="343/kh, Middle Monipur, Mirpur, Dhaka 1216";
 const WEBSITE_URL="https://nikhad.com";
 /* সোশ্যাল লিংক: আসল প্রোফাইল লিংক পেলে এখানে বসান; খালি থাকলে সার্চ লিংক খুলবে */
 const FACEBOOK_URL="https://www.facebook.com/bangalibazar21", MESSENGER_URL="", INSTAGRAM_URL="";
-const APP_VERSION_CODE=2, APP_VERSION_NAME="1.1";
+const APP_VERSION_CODE=3, APP_VERSION_NAME="1.2";
 /* পণ্য আপডেট: GitHub/ওয়েবসাইটে products.json আপলোড করে তার raw লিংক এখানে বসালে
    সব ব্যবহারকারীর অ্যাপে নতুন দাম/পণ্য নিজে নিজে চলে আসবে। উদাহরণ:
    const REMOTE_PRODUCTS_URL="https://raw.githubusercontent.com/imranbpbd23/nikhad-app/main/products.json"; */
@@ -315,6 +315,207 @@ const UPDATE_CHECK_URL="https://raw.githubusercontent.com/imranbpbd23/nikhad-app
 /* অর্ডার সার্ভার: পরে ব্যাকএন্ড/অ্যাডমিন প্যানেল হলে এখানে API লিংক বসবে।
    খালি থাকলে অর্ডার WhatsApp দিয়ে দোকানে পৌঁছায়। */
 const ORDER_API_URL="";
+
+/* ===== সার্ভার (Firebase Firestore) — অর্ডার কেন্দ্রীয়ভাবে দেখার ব্যবস্থা =====
+   MD-র Firebase প্রজেক্ট তৈরি হলে নিচের FIREBASE_CONFIG-এ মান বসালেই চালু হবে।
+   apiKey গোপন চাবি নয়, এটি প্রজেক্টের পরিচয় মাত্র; আসল নিরাপত্তা Firestore Rules-এ।
+   config খালি থাকলে অ্যাপ আগের মতোই লোকাল + WhatsApp পথে চলবে। */
+const FIREBASE_CONFIG={apiKey:"AIzaSyARyhX0vnV6sDqUCkUcXsIfK_4PcJ-Rc0c",authDomain:"nikhad-dhopa-apps.firebaseapp.com",projectId:"nikhad-dhopa-apps",storageBucket:"nikhad-dhopa-apps.firebasestorage.app",messagingSenderId:"948690847920",appId:"1:948690847920:web:92828a512dc8bb99579375"};
+const FIREBASE_ORDERS_COLLECTION="nikhad_orders";
+const FIREBASE_STATUS_COLLECTION="nikhad_order_status";
+function fbConfigured(){return !!(FIREBASE_CONFIG.apiKey&&FIREBASE_CONFIG.projectId)}
+function fbBase(){return "https://firestore.googleapis.com/v1/projects/"+encodeURIComponent(FIREBASE_CONFIG.projectId)+"/databases/(default)/documents"}
+function fsVal(v){
+  if(v===null||v===undefined)return{nullValue:null};
+  if(typeof v==="boolean")return{booleanValue:v};
+  if(typeof v==="number")return Number.isInteger(v)?{integerValue:String(v)}:{doubleValue:v};
+  if(Array.isArray(v))return{arrayValue:{values:v.map(fsVal)}};
+  if(typeof v==="object"){const f={};Object.keys(v).forEach(k=>{if(v[k]!==undefined)f[k]=fsVal(v[k])});return{mapValue:{fields:f}}}
+  return{stringValue:String(v)};
+}
+function fsUnval(v){
+  if(!v||typeof v!=="object")return null;
+  if("stringValue"in v)return v.stringValue;
+  if("integerValue"in v)return Number(v.integerValue);
+  if("doubleValue"in v)return Number(v.doubleValue);
+  if("booleanValue"in v)return v.booleanValue;
+  if("nullValue"in v)return null;
+  if("timestampValue"in v)return v.timestampValue;
+  if("arrayValue"in v)return (v.arrayValue.values||[]).map(fsUnval);
+  if("mapValue"in v){const o={},f=v.mapValue.fields||{};Object.keys(f).forEach(k=>o[k]=fsUnval(f[k]));return o}
+  return null;
+}
+function fsFields(obj){const f={};Object.keys(obj).forEach(k=>{if(obj[k]!==undefined&&k[0]!=="_")f[k]=fsVal(obj[k])});return f}
+function fsDocObj(doc){
+  const o={},f=(doc&&doc.fields)||{};
+  Object.keys(f).forEach(k=>o[k]=fsUnval(f[k]));
+  if(doc&&doc.name)o._docId=doc.name.split("/").pop();
+  return o;
+}
+async function fbFetch(url,opts,timeoutMs){
+  opts=opts||{};const ctl=(typeof AbortController!=="undefined")?new AbortController():null;
+  const t=ctl?setTimeout(()=>ctl.abort(),timeoutMs||12000):null;
+  try{return await fetch(url,Object.assign({},opts,ctl?{signal:ctl.signal}:{}))}
+  finally{if(t)clearTimeout(t)}
+}
+function fbRandomId(){
+  try{const a=new Uint8Array(18);crypto.getRandomValues(a);
+    return Array.from(a).map(b=>b.toString(16).padStart(2,"0")).join("")}catch(e){}
+  return Date.now().toString(36)+Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2);
+}
+async function fbSha256(text){
+  try{
+    if(typeof crypto!=="undefined"&&crypto.subtle&&typeof TextEncoder!=="undefined"){
+      const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(text));
+      return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("");
+    }
+  }catch(e){}
+  return (typeof sha256HexFallback==="function")?sha256HexFallback(text):"";
+}
+function fbOrderPhone(o){return String(o.phone||"").replace(/\D/g,"")}
+function fbStatusPayload(o){
+  return {orderId:String(o.id),stage:(o.stage===undefined?null:o.stage),
+    status:o.status||"",currentLocation:o.currentLocation||"",
+    cancelled:!!o.cancelled,updatedAt:new Date().toISOString()};
+}
+async function fbCreateDoc(collection,docId,data){
+  const url=fbBase()+"/"+collection+"?documentId="+encodeURIComponent(docId)+"&key="+encodeURIComponent(FIREBASE_CONFIG.apiKey);
+  const r=await fbFetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({fields:fsFields(data)})});
+  if(r.ok||r.status===409)return true; /* 409 = আগেই তৈরি, retry-তে ঠিক আছে */
+  throw new Error("Firestore "+r.status);
+}
+/* অর্ডার সার্ভারে পাঠানো: পুরো অর্ডার (শুধু অ্যাডমিন দেখতে পারবেন) +
+   আলাদা স্ট্যাটাস ডক (নাম/ঠিকানা ছাড়া, অর্ডার নম্বর+মোবাইল জানলেই গ্রাহক দেখতে পারবেন) */
+async function syncOrderToServer(o){
+  if(!fbConfigured()||!o)return false;
+  try{
+    if(!o._docId)o._docId=fbRandomId();
+    const data=Object.assign({},o);delete data._docId;delete data.serverSynced;
+    await fbCreateDoc(FIREBASE_ORDERS_COLLECTION,o._docId,data);
+    const sid=await fbSha256(String(o.id)+"|"+fbOrderPhone(o));
+    if(sid)await fbCreateDoc(FIREBASE_STATUS_COLLECTION,sid,fbStatusPayload(o));
+    o.serverSynced=true;return true;
+  }catch(e){o.serverSynced=false;return false}
+}
+let fbSyncing=false;
+async function syncPendingOrders(){
+  if(!fbConfigured()||fbSyncing||typeof orders==="undefined")return;
+  const pending=orders.filter(o=>o&&!o.serverSynced&&!o._server);
+  if(!pending.length)return;fbSyncing=true;
+  try{for(const o of pending){await syncOrderToServer(o)}try{store("nikhad-orders",orders)}catch(e){}}catch(e){}
+  fbSyncing=false;
+}
+/* গ্রাহকের ট্র্যাকিং: সার্ভার থেকে সর্বশেষ ধাপ/অবস্থান আনা */
+const fbRefreshing={};
+async function refreshOrderStatus(id){
+  if(!fbConfigured()||fbRefreshing[id]||typeof orders==="undefined")return;
+  const o=orders.find(x=>String(x.id)===String(id));if(!o)return;
+  fbRefreshing[id]=true;
+  try{
+    const sid=await fbSha256(String(o.id)+"|"+fbOrderPhone(o));if(!sid)return;
+    const url=fbBase()+"/"+FIREBASE_STATUS_COLLECTION+"/"+sid+"?key="+encodeURIComponent(FIREBASE_CONFIG.apiKey);
+    const r=await fbFetch(url,{});if(!r.ok)return;
+    const st=fsDocObj(await r.json());
+    const changed=(st.stage!==undefined&&st.stage!==null&&st.stage!==o.stage)||
+      (st.currentLocation&&st.currentLocation!==o.currentLocation)||(!!st.cancelled!==!!o.cancelled);
+    if(st.stage!==undefined&&st.stage!==null)o.stage=st.stage;
+    if(st.status)o.status=st.status;
+    if(st.currentLocation)o.currentLocation=st.currentLocation;
+    o.cancelled=!!st.cancelled;
+    try{store("nikhad-orders",orders)}catch(e){}
+    if(changed&&typeof openOrder==="function")openOrder(id);
+  }catch(e){}finally{delete fbRefreshing[id]}
+}
+/* অ্যাডমিন লগইন (Firebase Auth, ইমেইল+পাসওয়ার্ড) — PIN-এর পাশাপাশি সার্ভারের জন্য */
+function fbAdminToken(){
+  try{const t=JSON.parse(sessionStorage.getItem("fb-admin")||"null");
+    if(t&&t.idToken&&t.expiresAt>Date.now()+60000)return t.idToken}catch(e){}
+  return "";
+}
+async function fbAdminSignIn(){
+  const email=(document.getElementById("fbAdminEmail")||{}).value||"";
+  const pass=(document.getElementById("fbAdminPass")||{}).value||"";
+  if(!email.trim()||!pass){toast("অ্যাডমিন ইমেইল ও পাসওয়ার্ড দিন");return}
+  try{
+    const r=await fbFetch("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key="+
+      encodeURIComponent(FIREBASE_CONFIG.apiKey),
+      {method:"POST",headers:{"Content-Type":"application/json"},
+       body:JSON.stringify({email:email.trim(),password:pass,returnSecureToken:true})});
+    const d=await r.json();
+    if(!r.ok||!d.idToken)throw new Error("login");
+    sessionStorage.setItem("fb-admin",JSON.stringify({idToken:d.idToken,refreshToken:d.refreshToken,
+      email:d.email,expiresAt:Date.now()+(Number(d.expiresIn||3600)*1000)}));
+    toast("✅ সার্ভারে লগইন হয়েছে");
+    renderAdmin();fetchServerOrders();
+  }catch(e){toast("❌ লগইন হয়নি — ইমেইল/পাসওয়ার্ড যাচাই করুন")}
+}
+function fbAdminSignOut(){try{sessionStorage.removeItem("fb-admin")}catch(e){}renderAdmin()}
+function fbAdminHtml(){
+  if(!fbConfigured())return `<div class="panel" style="margin:10px 0"><b>🖥️ সার্ভার এখনো যুক্ত হয়নি</b>
+    <p style="margin:6px 0 0;line-height:1.6">এখন অর্ডার এই ডিভাইসেই থাকে ও WhatsApp-এ আসে। সার্ভার (Firebase) যুক্ত হলে সব ফোনের অর্ডার এখানে একসঙ্গে দেখা যাবে।</p></div>`;
+  if(!fbAdminToken())return `<div class="panel" style="margin:10px 0"><b>🖥️ সার্ভারের অর্ডার দেখতে অ্যাডমিন লগইন করুন</b>
+    <label>অ্যাডমিন ইমেইল</label><input class="f" id="fbAdminEmail" type="email" autocomplete="username" placeholder="admin@example.com"/>
+    <label>পাসওয়ার্ড</label><input class="f" id="fbAdminPass" type="password" autocomplete="current-password"/>
+    <button class="btn primary" style="margin-top:10px" onclick="fbAdminSignIn()">সার্ভারে লগইন করুন</button></div>`;
+  return `<div class="panel" style="margin:10px 0"><b>🖥️ সার্ভার যুক্ত আছে</b>
+    <p style="margin:6px 0">সব ফোনের অর্ডার এখানে আসবে। কনফার্ম/ধাপ বদলালে গ্রাহকের ট্র্যাকিংয়েও আপডেট যাবে।</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="btn primary" onclick="fetchServerOrders()">🔄 সার্ভার থেকে অর্ডার আনুন</button>
+    <button class="btn ghost" onclick="fbAdminSignOut()">সার্ভার লগআউট</button></div></div>`;
+}
+/* সার্ভারের সব অর্ডার এনে লোকাল তালিকার সঙ্গে মেলানো (সার্ভারেরটাই চূড়ান্ত) */
+async function fetchServerOrders(){
+  if(!fbConfigured())return;
+  const token=fbAdminToken();
+  if(!token){toast("আগে সার্ভারে অ্যাডমিন লগইন করুন");return}
+  try{
+    const url=fbBase()+"/"+FIREBASE_ORDERS_COLLECTION+
+      "?pageSize=300&orderBy="+encodeURIComponent("createdAt desc")+
+      "&key="+encodeURIComponent(FIREBASE_CONFIG.apiKey);
+    const r=await fbFetch(url,{headers:{"Authorization":"Bearer "+token}});
+    if(r.status===401||r.status===403){fbAdminSignOut();toast("সার্ভার লগইন মেয়াদ শেষ — আবার লগইন করুন");return}
+    if(!r.ok)throw new Error("list "+r.status);
+    const d=await r.json();
+    const server=(d.documents||[]).map(fsDocObj).filter(o=>o.id);
+    server.forEach(so=>{
+      so._server=true;so.serverSynced=true;
+      const i=orders.findIndex(x=>String(x.id)===String(so.id));
+      if(i>=0)orders[i]=Object.assign({},orders[i],so);else orders.push(so);
+    });
+    orders.sort((a,b)=>String(b.createdAt||"").localeCompare(String(a.createdAt||"")));
+    try{store("nikhad-orders",orders)}catch(e){}
+    renderAdmin();if(typeof renderOrders==="function")renderOrders();
+    toast("✅ সার্ভার থেকে "+server.length+"টি অর্ডার আনা হয়েছে");
+  }catch(e){toast("❌ সার্ভার থেকে অর্ডার আনা যায়নি — ইন্টারনেট যাচাই করুন")}
+}
+/* অ্যাডমিনের কনফার্ম/ধাপ/বাতিল সার্ভারে ফেরত পাঠানো */
+async function pushAdminOrderUpdate(o){
+  if(!fbConfigured()||!o||!o._docId)return;
+  const token=fbAdminToken();
+  if(!token){toast("⚠️ সার্ভারে আপডেট যায়নি — অ্যাডমিন লগইন করুন");return}
+  try{
+    const data=Object.assign({},o);delete data._docId;delete data._server;delete data.serverSynced;
+    const mask=Object.keys(data).filter(k=>data[k]!==undefined)
+      .map(k=>"updateMask.fieldPaths="+encodeURIComponent(k)).join("&");
+    const url=fbBase()+"/"+FIREBASE_ORDERS_COLLECTION+"/"+encodeURIComponent(o._docId)+
+      "?"+mask+"&key="+encodeURIComponent(FIREBASE_CONFIG.apiKey);
+    const r=await fbFetch(url,{method:"PATCH",
+      headers:{"Content-Type":"application/json","Authorization":"Bearer "+token},
+      body:JSON.stringify({fields:fsFields(data)})});
+    if(!r.ok)throw new Error("patch "+r.status);
+    const sid=await fbSha256(String(o.id)+"|"+fbOrderPhone(o));
+    if(sid){
+      const sp=fbStatusPayload(o);
+      const smask=Object.keys(sp).map(k=>"updateMask.fieldPaths="+encodeURIComponent(k)).join("&");
+      await fbFetch(fbBase()+"/"+FIREBASE_STATUS_COLLECTION+"/"+sid+"?"+smask+
+        "&key="+encodeURIComponent(FIREBASE_CONFIG.apiKey),
+        {method:"PATCH",headers:{"Content-Type":"application/json","Authorization":"Bearer "+token},
+         body:JSON.stringify({fields:fsFields(sp)})});
+    }
+  }catch(e){toast("⚠️ সার্ভারে আপডেট পাঠানো যায়নি — ইন্টারনেট যাচাই করে আবার চেষ্টা করুন")}
+}
+
 /* হেল্প সেন্টারের অনলাইন সার্ভিস (ঐচ্ছিক): সার্ভার প্রক্সির লিংক; খালি থাকলে
    অ্যাপের ভেতরের তথ্যভাণ্ডার থেকেই উত্তর আসে। কখনো অ্যাপের ভেতরে গোপন API key রাখা যাবে না। */
 const HELP_API_URL="";
@@ -629,6 +830,7 @@ function routeHtml(o){
     `<div style="text-align:center;width:86px"><div style="width:38px;height:38px;margin:auto;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:19px;background:${pt.on?"var(--amber)":"var(--soft)"};border:2px solid ${pt.on?"var(--amber)":"var(--bord)"};${pt.on?"box-shadow:0 0 0 5px rgba(245,158,11,.25)":""}">${pt.ic}</div><div style="font-size:12px;font-weight:${pt.on?"900":"700"};color:${pt.on?"var(--txt)":"var(--mut)"};margin-top:5px;line-height:1.35">${pt.t}</div></div>`).join("")+`</div>`;
 }
 function renderOrders(){
+  syncPendingOrders();
   $("orderList").innerHTML=orders.length?orders.map(o=>`
     <div class="panel ordercard" style="margin:10px 0" onclick="openOrder('${esc(o.id)}')"><b>অর্ডার #${esc(o.id)}</b> <span class="status">${esc(orderStageLabel(o))}</span>
     <p style="margin-top:7px">${o.items.map(i=>esc(i.name)+" × "+toBn(i.q)).join("<br/>")}</p>
@@ -638,6 +840,7 @@ function renderOrders(){
 }
 function openOrder(id){
   const o=orders.find(x=>String(x.id)===String(id));if(!o)return;
+  refreshOrderStatus(id);
   const stage=orderStage(o);
   const eta=norm(o.district)==="ঢাকা"||norm(o.district)==="dhaka"?"ঢাকার ভেতরে আনুমানিক ১–২ কর্মদিবস":"ঢাকার বাইরে আনুমানিক ২–৪ কর্মদিবস";
   const waText="আসসালামু আলাইকুম, আমি আমার অর্ডারের স্ট্যাটাস জানতে চাই।\\nআমার অর্ডার নম্বর: #"+o.id;
@@ -743,7 +946,8 @@ async function submitOrder(){
     payment:"ক্যাশ অন ডেলিভারি"};
   const btn=$("coSubmit");btn.disabled=true;btn.textContent="অর্ডার পাঠানো হচ্ছে…";
   let sentToServer=false;
-  if(ORDER_API_URL){
+  if(fbConfigured()){sentToServer=await syncOrderToServer(order)}
+  else if(ORDER_API_URL){
     try{const r=await fetch(ORDER_API_URL,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(order)});
       sentToServer=r.ok}catch(e){sentToServer=false}
   }
@@ -872,20 +1076,20 @@ function adminSetStage(id,stage){
   o.currentLocation=stageLocation(stage,o.district);
   if(stage>=3&&!o.confirmedAt)o.confirmedAt=new Date().toISOString();
   if(stage===6)o.deliveredAt=new Date().toISOString();
-  adminSave();toast("✅ অর্ডার #"+o.id+" — "+o.status);
+  adminSave();pushAdminOrderUpdate(o);toast("✅ অর্ডার #"+o.id+" — "+o.status);
 }
 function adminConfirm(id){adminSetStage(id,3)}
 function adminCancel(id){
   const o=orders.find(x=>String(x.id)===String(id));if(!o)return;
   if(!confirm("অর্ডার #"+o.id+" বাতিল করবেন? গ্রাহকের ট্র্যাকিংয়ে “অর্ডার বাতিল” দেখাবে।"))return;
   o.cancelled=true;o.status="অর্ডার বাতিল";o.currentLocation="অর্ডার বাতিল করা হয়েছে";
-  adminSave();toast("অর্ডার #"+o.id+" বাতিল করা হয়েছে");
+  adminSave();pushAdminOrderUpdate(o);toast("অর্ডার #"+o.id+" বাতিল করা হয়েছে");
 }
 function adminRestore(id){
   const o=orders.find(x=>String(x.id)===String(id));if(!o)return;
   o.cancelled=false;o.status=ORDER_STAGES[orderStage(o)-1].t;
   o.currentLocation=stageLocation(orderStage(o),o.district);
-  adminSave();toast("✅ অর্ডার #"+o.id+" আবার চালু করা হয়েছে");
+  adminSave();pushAdminOrderUpdate(o);toast("✅ অর্ডার #"+o.id+" আবার চালু করা হয়েছে");
 }
 function setAdminFilter(f){adminFilter=f;renderAdmin()}
 function adminOrderCard(o){
@@ -962,6 +1166,7 @@ function renderAdmin(){
   <div class="rowhead" style="margin-top:14px"><h2>🔐 গ্রাহক সেবা কেন্দ্র</h2>
   <button class="btn ghost" onclick="lockAdmin(true);toast('🔒 লক করা হয়েছে')">🔒 লক / বের হোন</button></div>
   <p style="color:var(--mut);line-height:1.6;margin-top:0">শুধুমাত্র নিখাদ কাস্টমার প্রতিনিধির জন্য। এখান থেকে অর্ডার দেখুন, গ্রাহককে কল করুন, অর্ডার কনফার্ম ও ধাপ আপডেট করুন — গ্রাহকের ট্র্যাকিংয়ে সঙ্গে সঙ্গে দেখা যাবে।</p>
+  ${fbAdminHtml()}
   <div class="admdate">
     <label for="adminDateInput">📅 তারিখ বেছে নিন</label>
     <div class="row">
