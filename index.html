@@ -433,21 +433,39 @@ function fbAdminToken(){
     if(t&&t.idToken&&t.expiresAt>Date.now()+60000)return t.idToken}catch(e){}
   return "";
 }
+async function fbAuthCall(action,email,pass){
+  const r=await fbFetch("https://identitytoolkit.googleapis.com/v1/accounts:"+action+"?key="+
+    encodeURIComponent(FIREBASE_CONFIG.apiKey),
+    {method:"POST",headers:{"Content-Type":"application/json"},
+     body:JSON.stringify({email:email,password:pass,returnSecureToken:true})});
+  const d=await r.json().catch(()=>({}));
+  return {ok:r.ok&&!!d.idToken,d:d,code:((d.error&&d.error.message)||"")};
+}
+function fbAdminSaveSession(d){
+  sessionStorage.setItem("fb-admin",JSON.stringify({idToken:d.idToken,refreshToken:d.refreshToken,
+    email:d.email,expiresAt:Date.now()+(Number(d.expiresIn||3600)*1000)}));
+}
 async function fbAdminSignIn(){
-  const email=(document.getElementById("fbAdminEmail")||{}).value||"";
+  const email=((document.getElementById("fbAdminEmail")||{}).value||"").trim();
   const pass=(document.getElementById("fbAdminPass")||{}).value||"";
-  if(!email.trim()||!pass){toast("অ্যাডমিন ইমেইল ও পাসওয়ার্ড দিন");return}
+  if(!email||!pass){toast("অ্যাডমিন ইমেইল ও পাসওয়ার্ড দিন");return}
   try{
-    const r=await fbFetch("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key="+
-      encodeURIComponent(FIREBASE_CONFIG.apiKey),
-      {method:"POST",headers:{"Content-Type":"application/json"},
-       body:JSON.stringify({email:email.trim(),password:pass,returnSecureToken:true})});
-    const d=await r.json();
-    if(!r.ok||!d.idToken)throw new Error("login");
-    sessionStorage.setItem("fb-admin",JSON.stringify({idToken:d.idToken,refreshToken:d.refreshToken,
-      email:d.email,expiresAt:Date.now()+(Number(d.expiresIn||3600)*1000)}));
-    toast("✅ সার্ভারে লগইন হয়েছে");
-    renderAdmin();fetchServerOrders();
+    let res=await fbAuthCall("signInWithPassword",email,pass);
+    if(res.ok){fbAdminSaveSession(res.d);toast("✅ সার্ভারে লগইন হয়েছে");renderAdmin();fetchServerOrders();return}
+    /* অ্যাডমিন অ্যাকাউন্ট এখনো তৈরি না হলে শুধু MD-র ইমেইলের জন্য নিজে থেকে তৈরি */
+    const notFound=/EMAIL_NOT_FOUND|INVALID_LOGIN_CREDENTIALS|USER_NOT_FOUND/.test(res.code);
+    if(notFound&&email.toLowerCase()==="mdimranbp23@gmail.com"){
+      const up=await fbAuthCall("signUp",email,pass);
+      if(up.ok){
+        const again=await fbAuthCall("signInWithPassword",email,pass);
+        fbAdminSaveSession(again.ok?again.d:up.d);
+        toast("✅ অ্যাডমিন অ্যাকাউন্ট তৈরি হয়ে গেছে");
+        renderAdmin();fetchServerOrders();return;
+      }
+      if(/EMAIL_EXISTS/.test(up.code)){toast("❌ লগইন হয়নি — পাসওয়ার্ড ভুল হতে পারে");return}
+      if(/WEAK_PASSWORD/.test(up.code)){toast("❌ পাসওয়ার্ড আরও শক্তিশালী দিন (কমপক্ষে ৬ অক্ষর)");return}
+    }
+    toast("❌ লগইন হয়নি — ইমেইল/পাসওয়ার্ড যাচাই করুন");
   }catch(e){toast("❌ লগইন হয়নি — ইমেইল/পাসওয়ার্ড যাচাই করুন")}
 }
 function fbAdminSignOut(){try{sessionStorage.removeItem("fb-admin")}catch(e){}renderAdmin()}
